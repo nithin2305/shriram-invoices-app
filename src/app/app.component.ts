@@ -307,7 +307,7 @@ interface ClientStat { name: string; count: number; total: number; }
 
       <div class="card">
         <div class="inv-toolbar">
-          <input class="searchbox" [(ngModel)]="invoiceFilter" placeholder="Search by invoice no / customer / date">
+          <input class="searchbox" [(ngModel)]="invoiceFilter" placeholder="Search by invoice no / customer / date / L.R. no / vehicle no">
           <label class="checkbox-row">
             <input type="checkbox" [checked]="allFilteredSelected" (change)="toggleAllFiltered()">
             <span>Select all shown</span>
@@ -322,6 +322,12 @@ interface ClientStat { name: string; count: number; total: number; }
             <div class="inv-label">
               <strong>#{{ s.invoiceNo }}</strong>
               <span class="inv-meta">{{ s.dateDisplay }} · {{ s.customer.name }}</span>
+              <span class="inv-lr-hit" *ngIf="matchedLrs(s).length">
+                L.R. {{ matchedLrs(s).join(', ') }}
+              </span>
+              <span class="inv-lr-hit" *ngIf="matchedVehicles(s).length">
+                Vehicle {{ matchedVehicles(s).join(', ') }}
+              </span>
             </div>
             <div class="inv-amt">₹{{ fmt(s.total) }}</div>
             <div class="inv-actions">
@@ -706,6 +712,8 @@ interface ClientStat { name: string; count: number; total: number; }
     .inv-label strong { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
     .inv-meta { display: block; font-size: 12px; color: var(--muted); white-space: nowrap;
       overflow: hidden; text-overflow: ellipsis; }
+    .inv-lr-hit { display: block; font-size: 11px; font-weight: 600; color: var(--green);
+      font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .inv-amt { font-weight: 600; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .inv-actions { display: flex; gap: 6px; }
 
@@ -1106,7 +1114,50 @@ export class AppComponent {
     return this.savedInvoices.filter(s =>
       (s.invoiceNo ?? '').toLowerCase().includes(q) ||
       (s.customer?.name ?? '').toLowerCase().includes(q) ||
-      (s.dateDisplay ?? '').toLowerCase().includes(q));
+      (s.dateDisplay ?? '').toLowerCase().includes(q) ||
+      this.hasLrMatch(s, q) ||
+      this.hasVehicleMatch(s, q));
+  }
+
+  /**
+   * Strip everything except letters and digits, lower-case the rest.
+   * Lets "TN01AB1234", "tn-01-ab-1234" and "TN 01 AB 1234" all match each other.
+   */
+  private plain(v: string | null | undefined): string {
+    return (v ?? '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  }
+
+  /** True when any L.R. number on this invoice contains the search text. */
+  private hasLrMatch(s: StoredInvoice, q: string): boolean {
+    return (s.lrRows ?? []).some(r => (r?.lrNo ?? '').trim().toLowerCase().includes(q));
+  }
+
+  /** True when any vehicle number on this invoice contains the search text. */
+  private hasVehicleMatch(s: StoredInvoice, q: string): boolean {
+    const qp = this.plain(q);
+    if (!qp) { return false; }
+    return (s.vehicles ?? []).some(v => this.plain(v?.vehicleNo).includes(qp));
+  }
+
+  /**
+   * L.R. numbers on this invoice that match the current search text — shown
+   * under the row so it is clear why the invoice came up.
+   */
+  matchedLrs(s: StoredInvoice): string[] {
+    const q = this.invoiceFilter.trim().toLowerCase();
+    if (!q) { return []; }
+    return (s.lrRows ?? [])
+      .map(r => (r?.lrNo ?? '').trim())
+      .filter(no => no && no.toLowerCase().includes(q));
+  }
+
+  /** Vehicle numbers on this invoice that match the current search text. */
+  matchedVehicles(s: StoredInvoice): string[] {
+    const qp = this.plain(this.invoiceFilter);
+    if (!qp) { return []; }
+    return (s.vehicles ?? [])
+      .map(v => (v?.vehicleNo ?? '').trim())
+      .filter(no => no && this.plain(no).includes(qp));
   }
 
   get selectedCount(): number { return this.selectedNos.size; }
