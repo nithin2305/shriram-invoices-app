@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
 import * as ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { StoredInvoice } from './data.service';
+import { StoredInvoice, billedTotal } from './data.service';
 
 const HEADER_BLUE = 'FF1A2B49';
 const THIN_BORDER: Partial<ExcelJS.Borders> = {
@@ -26,6 +26,7 @@ export class MonthlyReportService {
    */
   async generateFinancialYear(rows: StoredInvoice[], fyStart: number): Promise<void> {
     const wb = new ExcelJS.Workbook();
+    const active = rows.filter(r => !r.cancelled);   // the summaries leave out cancelled invoices
 
     // ---------- Sheet 1: month-wise ----------
     const wsM = wb.addWorksheet('Month-wise');
@@ -42,8 +43,8 @@ export class MonthlyReportService {
       const m = ((3 + i) % 12) + 1;                    // 4..12, 1..3
       const y = m >= 4 ? fyStart : fyStart + 1;
       const prefix = `${y}-${String(m).padStart(2, '0')}`;
-      const inMonth = rows.filter(r => (r.isoDate ?? '').startsWith(prefix));
-      const amt = inMonth.reduce((a, r) => a + (Number(r.total) || 0), 0);
+      const inMonth = active.filter(r => (r.isoDate ?? '').startsWith(prefix));
+      const amt = inMonth.reduce((a, r) => a + billedTotal(r), 0);
       grand += amt; grandCount += inMonth.length;
       const row = wsM.addRow({ month: `${monthNames[m - 1]} ${y}`, count: inMonth.length, amt });
       row.getCell('amt').numFmt = '#,##0.00';
@@ -62,10 +63,10 @@ export class MonthlyReportService {
     this.styleHeader(wsC);
 
     const byClient = new Map<string, { gst: string; count: number; amt: number }>();
-    rows.forEach(r => {
+    active.forEach(r => {
       const key = (r.customer?.name ?? '').trim() || '(no name)';
       const e = byClient.get(key) ?? { gst: r.customer?.gstNo ?? '', count: 0, amt: 0 };
-      e.count++; e.amt += Number(r.total) || 0;
+      e.count++; e.amt += billedTotal(r);
       if (!e.gst && r.customer?.gstNo) { e.gst = r.customer.gstNo; }
       byClient.set(key, e);
     });
@@ -115,9 +116,9 @@ export class MonthlyReportService {
 
     let grandTotal = 0;
     rows.forEach(r => {
-      grandTotal += Number(r.total) || 0;
+      grandTotal += billedTotal(r);
       const veh = (r.vehicles ?? []).map(v => `${v.vehicleNo} (${v.vehicleType})`).join(', ');
-      const chg = (r.charges ?? []).map(c => `${c.label}: ${Number(c.amount).toFixed(2)}`).join('; ');
+      const chg = r.cancelled ? `CANCELLED: ${r.cancelReason ?? ''}` : (r.charges ?? []).map(c => `${c.label}: ${Number(c.amount).toFixed(2)}`).join('; ');
       const row = ws.addRow({
         date: r.dateDisplay,
         no: r.invoiceNo,
@@ -126,7 +127,7 @@ export class MonthlyReportService {
         veh,
         lrNos: (r.lrRows ?? []).map(l => (l.lrNo ?? '').trim()).filter(Boolean).join(', '),
         chg,
-        amt: Number(r.total) || 0
+        amt: billedTotal(r)
       });
       row.getCell('amt').numFmt = '#,##0.00';
       row.alignment = { vertical: 'top', wrapText: true };

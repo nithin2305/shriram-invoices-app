@@ -19,6 +19,20 @@ export interface StoredInvoice {
   signatoryName: string;
   bothCopies: boolean;
   savedAt: string;          // ISO timestamp
+  cancelled?: boolean;      // kept on record, but counts as zero everywhere
+  cancelReason?: string;
+  cancelledAt?: string;     // ISO timestamp
+}
+
+/** Amount an invoice adds to totals: a cancelled invoice counts as zero. */
+export function billedTotal(r: StoredInvoice): number {
+  return r.cancelled ? 0 : Number(r.total) || 0;
+}
+
+/** Contents of a backup file. */
+export interface Backup {
+  invoices: StoredInvoice[];
+  clients: StoredClient[];
 }
 
 export interface StoredClient extends CustomerDetails {
@@ -149,35 +163,30 @@ export class DataService {
 
   /** Invoices whose INVOICE DATE (not saved/created date) is between fromIso and toIso, both inclusive. */
   async listByInvoiceDate(fromIso: string, toIso: string): Promise<StoredInvoice[]> {
-    const { data, error } = await this.sb
+    return this.listAll<StoredInvoice>((from, to) => this.sb
       .from('invoices').select('data')
       .gte('iso_date', fromIso).lte('iso_date', toIso)
-      .order('iso_date').order('invoice_no');
-    if (error) { throw error; }
-    return (data ?? []).map(r => r.data as StoredInvoice);
+      .order('iso_date').order('invoice_no').range(from, to));
   }
 
   /** All invoices of one client, optionally limited to an iso-date range. */
   async listByClient(customerName: string, fromIso?: string, toIso?: string): Promise<StoredInvoice[]> {
-    let q = this.sb.from('invoices').select('data')
-      .eq('customer_name', customerName).order('iso_date');
-    if (fromIso) { q = q.gte('iso_date', fromIso); }
-    if (toIso) { q = q.lte('iso_date', toIso); }
-    const { data, error } = await q;
-    if (error) { throw error; }
-    return (data ?? []).map(r => r.data as StoredInvoice);
+    return this.listAll<StoredInvoice>((from, to) => {
+      let q = this.sb.from('invoices').select('data').eq('customer_name', customerName);
+      if (fromIso) { q = q.gte('iso_date', fromIso); }
+      if (toIso) { q = q.lte('iso_date', toIso); }
+      return q.order('iso_date').order('invoice_no').range(from, to);
+    });
   }
 
   /** All invoices of an Indian financial year (April fyStart – March fyStart+1). */
   async listByFinancialYear(fyStart: number): Promise<StoredInvoice[]> {
     const start = `${fyStart}-04-01`;
     const end = `${fyStart + 1}-04-01`;
-    const { data, error } = await this.sb
+    return this.listAll<StoredInvoice>((from, to) => this.sb
       .from('invoices').select('data')
       .gte('iso_date', start).lt('iso_date', end)
-      .order('iso_date');
-    if (error) { throw error; }
-    return (data ?? []).map(r => r.data as StoredInvoice);
+      .order('iso_date').order('invoice_no').range(from, to));
   }
 
   async listRecent(limit = 50): Promise<StoredInvoice[]> {
@@ -188,9 +197,33 @@ export class DataService {
     return (data ?? []).map(r => r.data as StoredInvoice);
   }
 
-  async deleteInvoice(invoiceNo: string): Promise<void> {
-    const { error } = await this.sb.from('invoices').delete().eq('invoice_no', invoiceNo);
+  /**
+   * Fetch every matching row, page by page. Supabase returns at most 1000 rows
+   * per request, so a single select would silently miss the rest.
+   */
+  private async listAll<T>(
+    page: (from: number, to: number) => PromiseLike<{ data: { data: unknown }[] | null; error: { code?: string } | null }>
+  ): Promise<T[]> {
+    const out: T[] = [];
+    for (;;) {
+      const { data, error } = await page(out.length, out.length + 999);
+      if (error && error.code !== 'PGRST103') { throw error; }   // PGRST103 = asked past the last row
+      if (!data?.length) { return out; }
+      data.forEach(r => out.push(r.data as T));
+    }
+  }
+
+  /** Cancel an invoice (with a reason), or reopen it (reason = null). It is never deleted. */
+  async setCancelled(invoiceNo: string, reason: string | null): Promise<void> {
+    const rec = await this.getInvoice(invoiceNo);
+    if (!rec) { throw new Error('Invoice not found.'); }
+    const { cancelled, cancelReason, cancelledAt, ...rest } = rec;
+    const data: StoredInvoice = reason === null ? rest
+      : { ...rest, cancelled: true, cancelReason: reason, cancelledAt: new Date().toISOString() };
+    const { data: changed, error } = await this.sb.from('invoices')
+      .update({ data }).eq('invoice_no', invoiceNo).select('invoice_no');
     if (error) { throw error; }
+    if (!changed?.length) { throw new Error('The invoice was not changed.'); }
   }
 
   rowToInvoice(rec: StoredInvoice, company: Invoice['company']): Invoice {
@@ -199,37 +232,49 @@ export class DataService {
       customer: { ...rec.customer },
       invoiceNo: rec.invoiceNo,
       date: rec.dateDisplay,
-      vehicles: rec.vehicles ?? [],
-      charges: rec.charges ?? [],
-      lrRows: rec.lrRows ?? [],
+      // copies, so editing the form never changes the saved list
+      vehicles: (rec.vehicles ?? []).map(v => ({ ...v })),
+      charges: (rec.charges ?? []).map(c => ({ ...c })),
+      lrRows: (rec.lrRows ?? []).map(l => ({ ...l })),
       gstNote: rec.gstNote,
       amountInWords: rec.amountInWords,
       digitalSignature: rec.digitalSignature,
       signatoryName: rec.signatoryName,
-      bothCopies: rec.bothCopies
+      bothCopies: rec.bothCopies,
+      cancelled: !!rec.cancelled
     };
   }
 
   // ---------------- BACKUP / RESTORE ----------------
   async exportAll(): Promise<string> {
-    const [inv, cli] = await Promise.all([
-      this.sb.from('invoices').select('data'),
-      this.sb.from('clients').select('data')
+    const [invoices, clients] = await Promise.all([
+      this.listAll<StoredInvoice>((from, to) =>
+        this.sb.from('invoices').select('data').order('invoice_no').range(from, to)),
+      this.listAll<StoredClient>((from, to) =>
+        this.sb.from('clients').select('data').order('id').range(from, to))
     ]);
-    if (inv.error) { throw inv.error; }
-    if (cli.error) { throw cli.error; }
-    const invoices = (inv.data ?? []).map(r => r.data);
-    const clients = (cli.data ?? []).map(r => r.data);
     return JSON.stringify(
       { version: 1, exportedAt: new Date().toISOString(), invoices, clients },
       null, 2
     );
   }
 
-  async importAll(json: string): Promise<void> {
-    const parsed = JSON.parse(json);
-    if (Array.isArray(parsed.invoices) && parsed.invoices.length) {
-      const rows: InvoiceRow[] = parsed.invoices.map((rec: StoredInvoice) => ({
+  /** Read and check a backup file without changing anything. */
+  parseBackup(json: string): Backup {
+    const p = JSON.parse(json);
+    if (!Array.isArray(p?.invoices) || p.invoices.some((r: StoredInvoice) => !r?.invoiceNo)) {
+      throw new Error('this is not a backup file from this app.');
+    }
+    return { invoices: p.invoices, clients: Array.isArray(p.clients) ? p.clients : [] };
+  }
+
+  /**
+   * Restore a backup. Invoices with the same number are replaced by the backup's
+   * version. Clients are only added when no client with that name exists.
+   */
+  async importAll(backup: Backup): Promise<void> {
+    for (let i = 0; i < backup.invoices.length; i += 500) {
+      const rows: InvoiceRow[] = backup.invoices.slice(i, i + 500).map(rec => ({
         invoice_no: rec.invoiceNo,
         iso_date: rec.isoDate ?? this.toIso(rec.dateDisplay),
         saved_at: rec.savedAt ?? new Date().toISOString(),
@@ -240,12 +285,19 @@ export class DataService {
       const { error } = await this.sb.from('invoices').upsert(rows, { onConflict: 'invoice_no' });
       if (error) { throw error; }
     }
-    if (Array.isArray(parsed.clients) && parsed.clients.length) {
-      const rows = parsed.clients.map((c: StoredClient) => {
+    const key = (name: string | undefined) => (name ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const known = new Set((await this.listClients()).map(c => key(c.name)));
+    const missing = backup.clients.filter(c => {
+      const k = key(c.name);
+      if (!k || known.has(k)) { return false; }
+      known.add(k);
+      return true;
+    });
+    if (missing.length) {
+      const { error } = await this.sb.from('clients').insert(missing.map(c => {
         const { id, ...rest } = c;
         return { name: rest.name, data: rest };
-      });
-      const { error } = await this.sb.from('clients').insert(rows);
+      }));
       if (error) { throw error; }
     }
   }

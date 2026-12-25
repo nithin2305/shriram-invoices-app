@@ -79,6 +79,12 @@ the database (upsert by invoice no). New invoice numbers are inserted as usual.
 - **Saved invoices list** with filter, per-row **Load** (edit in place) and
   **Copy** (duplicate with next number + today's date), plus checkboxes to
   **bulk-download the selected invoices as PDFs in one ZIP**.
+- **Share**: opens the phone's share menu (WhatsApp, e-mail …) with the invoice PDF
+  attached; browsers that cannot share files download the PDF instead.
+- **Cancel instead of delete**: a cancelled invoice keeps its number and stays in the
+  list and reports with a zero amount; its PDF is stamped CANCELLED. It can be reopened.
+- **Typing suggestions** for vehicles, places, goods and packages from recent invoices.
+- **Weekly backup reminder** (per device) with one-click download.
 - **Manage clients**: add, edit and delete clients from the UI (and a one-click
   "save this bill-to as a client" button).
 - **Validation before save**: invoice no, valid dd.mm.yyyy dates, customer name,

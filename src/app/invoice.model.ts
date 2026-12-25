@@ -52,6 +52,7 @@ export interface Invoice {
   digitalSignature: boolean;
   signatoryName: string;
   bothCopies: boolean;   // true = ORIGINAL + DUPLICATE, false = ORIGINAL only
+  cancelled?: boolean;   // prints CANCELLED across the PDF
 }
 
 export const DEFAULT_COMPANY: CompanyDetails = {

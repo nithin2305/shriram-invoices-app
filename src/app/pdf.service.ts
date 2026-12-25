@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
 import { jsPDF } from 'jspdf';
 import { CompanyDetails, Invoice, LrRow, formatAmount, invoiceTotal } from './invoice.model';
-import { StoredInvoice } from './data.service';
+import { StoredInvoice, billedTotal } from './data.service';
 import { SIGNATURE_IMG } from './signature';
 
 @Injectable({ providedIn: 'root' })
@@ -89,16 +89,16 @@ export class PdfService {
     let total = 0;
     rows.forEach((r, i) => {
       if (y > 275) { doc.addPage(); y = drawTableHead(16); }
-      total += Number(r.total) || 0;
+      total += billedTotal(r);
       doc.setFont('times', 'normal'); doc.setFontSize(10);
       doc.text(String(i + 1), col.snoC, y, { align: 'center' });
       doc.text(r.dateDisplay ?? '', col.date, y);
       doc.text(r.invoiceNo ?? '', col.invNo, y);
-      const veh = (r.vehicles ?? []).map(v => v.vehicleNo).filter(Boolean).join(', ');
+      const veh = (r.cancelled ? 'CANCELLED  ' : '') + (r.vehicles ?? []).map(v => v.vehicleNo).filter(Boolean).join(', ');
       const vehLine = (doc.splitTextToSize(veh, vehMaxW) as string[])[0] ?? '';
       doc.text(vehLine, col.veh, y);
       doc.text(String((r.lrRows ?? []).length), col.lrC, y, { align: 'center' });
-      doc.text(formatAmount(Number(r.total) || 0), col.amtR, y, { align: 'right' });
+      doc.text(formatAmount(billedTotal(r)), col.amtR, y, { align: 'right' });
       doc.setDrawColor(200, 205, 214);
       doc.line(M, y + 2, R, y + 2);
       doc.setDrawColor(0, 0, 0);
@@ -111,7 +111,8 @@ export class PdfService {
     doc.setLineWidth(0.5);
     doc.line(M, y - 4.5, R, y - 4.5);
     doc.setFont('times', 'bold'); doc.setFontSize(11.5);
-    doc.text(`TOTAL  (${rows.length} invoice${rows.length === 1 ? '' : 's'})`, col.veh, y + 1);
+    const billed = rows.filter(r => !r.cancelled).length;
+    doc.text(`TOTAL  (${billed} invoice${billed === 1 ? '' : 's'})`, col.veh, y + 1);
     doc.text(formatAmount(total), col.amtR, y + 1, { align: 'right' });
 
     // page numbers
@@ -133,7 +134,21 @@ export class PdfService {
     } else {
       this.drawPage(doc, inv, 'ORIGINAL COPY');
     }
+    if (inv.cancelled) {
+      for (let p = 1; p <= doc.getNumberOfPages(); p++) { doc.setPage(p); this.stampCancelled(doc); }
+    }
     return doc;
+  }
+
+  /** Large see-through CANCELLED across the page. */
+  private stampCancelled(doc: jsPDF): void {
+    doc.saveGraphicsState();
+    doc.setGState(doc.GState({ opacity: 0.3 }));
+    doc.setTextColor(220, 38, 38);
+    doc.setFont('times', 'bold'); doc.setFontSize(84);
+    doc.text('CANCELLED', 52, 222, { angle: 50 });
+    doc.restoreGraphicsState();
+    doc.setTextColor(0, 0, 0);
   }
 
   /** Stamp the embedded signature image, centered on cx with its bottom at baseY. */

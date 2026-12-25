@@ -5,13 +5,13 @@ import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import {
-  Invoice, DEFAULT_COMPANY, DEFAULT_GST_NOTE, invoiceTotal, formatAmount
+  Invoice, Vehicle, DEFAULT_COMPANY, DEFAULT_GST_NOTE, invoiceTotal, formatAmount
 } from './invoice.model';
 import { numberToWordsIndian } from './number-to-words';
 import { PdfService } from './pdf.service';
 import { ExcelService } from './excel.service';
 import { CLIENTS } from './clients';
-import { DataService, StoredInvoice, StoredClient } from './data.service';
+import { DataService, StoredInvoice, StoredClient, billedTotal } from './data.service';
 import { MonthlyReportService } from './monthly-report.service';
 
 type Page = 'dashboard' | 'invoice' | 'saved' | 'reports' | 'clients' | 'settings';
@@ -88,6 +88,15 @@ interface ClientStat { name: string; count: number; total: number; }
       <button class="btn small" (click)="retryLoad()">Try again</button>
     </div>
 
+    <div class="infobar" *ngIf="backupDue">
+      <span>{{ lastBackup ? 'Your last backup on this device was on ' + (lastBackup | date:'dd.MM.yyyy') + '.' : 'No backup has been saved on this device yet.' }}
+        Download a copy of all invoices and clients.</span>
+      <span class="bar-actions">
+        <button class="btn small save" (click)="backup()" [disabled]="backingUp">{{ backingUp ? 'Preparing…' : 'Download backup' }}</button>
+        <button class="btn small" (click)="backupLater()">Later</button>
+      </span>
+    </div>
+
     <!-- ========== DASHBOARD ========== -->
     <section *ngIf="page === 'dashboard'" class="page-wrap">
       <div class="page-head">
@@ -124,11 +133,11 @@ interface ClientStat { name: string; count: number; total: number; }
             <button class="btn link" (click)="go('saved')">View all →</button>
           </div>
           <div class="recent-list">
-            <div class="recent-row" *ngFor="let s of recentInvoices" (click)="loadInvoice(s.invoiceNo)">
+            <div class="recent-row" *ngFor="let s of recentInvoices" [class.cancelled]="s.cancelled" (click)="loadInvoice(s.invoiceNo)">
               <div class="recent-no">#{{ s.invoiceNo }}</div>
               <div class="recent-info">
                 <strong>{{ s.customer.name }}</strong>
-                <span>{{ s.dateDisplay }}</span>
+                <span>{{ s.dateDisplay }}{{ s.cancelled ? ' · CANCELLED' : '' }}</span>
               </div>
               <div class="recent-amt">₹{{ fmt(s.total) }}</div>
             </div>
@@ -222,7 +231,7 @@ interface ClientStat { name: string; count: number; total: number; }
           <section class="card">
             <h2>Vehicles</h2>
             <div class="row-line" *ngFor="let v of inv.vehicles; let i = index">
-              <label>Vehicle No <input [(ngModel)]="v.vehicleNo" (ngModelChange)="onChange()"></label>
+              <label>Vehicle No <input [(ngModel)]="v.vehicleNo" (ngModelChange)="onVehicleNo(v)" list="vehNos"></label>
               <label>Vehicle Type
                 <input [(ngModel)]="v.vehicleType" (ngModelChange)="onChange()" list="vehTypes" placeholder="FTL / 20FT CNTR …">
               </label>
@@ -236,6 +245,12 @@ interface ClientStat { name: string; count: number; total: number; }
               <option value="32FT CNTR"></option><option value="32FT MXL"></option>
               <option value="TROLLEY"></option><option value="TRAILER"></option>
             </datalist>
+            <!-- suggestions from recently saved invoices -->
+            <datalist id="vehNos"><option *ngFor="let o of suggest.vehicleNo" [value]="o"></option></datalist>
+            <datalist id="lrFrom"><option *ngFor="let o of suggest.from" [value]="o"></option></datalist>
+            <datalist id="lrTo"><option *ngFor="let o of suggest.to" [value]="o"></option></datalist>
+            <datalist id="lrGoods"><option *ngFor="let o of suggest.description" [value]="o"></option></datalist>
+            <datalist id="lrPkgs"><option *ngFor="let o of suggest.pkgs" [value]="o"></option></datalist>
           </section>
 
           <section class="card">
@@ -248,10 +263,10 @@ interface ClientStat { name: string; count: number; total: number; }
                 <tr *ngFor="let row of inv.lrRows; let i = index">
                   <td data-label="L.R. No"><input [(ngModel)]="row.lrNo" (ngModelChange)="onChange()"></td>
                   <td data-label="Date"><input [(ngModel)]="row.date" (ngModelChange)="onChange()"></td>
-                  <td data-label="From"><input [(ngModel)]="row.from" (ngModelChange)="onChange()"></td>
-                  <td data-label="To"><input [(ngModel)]="row.to" (ngModelChange)="onChange()"></td>
-                  <td data-label="Description"><input [(ngModel)]="row.description" (ngModelChange)="onChange()"></td>
-                  <td data-label="Pkgs"><input [(ngModel)]="row.pkgs" (ngModelChange)="onChange()" placeholder="ROLL 12"></td>
+                  <td data-label="From"><input [(ngModel)]="row.from" (ngModelChange)="onChange()" list="lrFrom"></td>
+                  <td data-label="To"><input [(ngModel)]="row.to" (ngModelChange)="onChange()" list="lrTo"></td>
+                  <td data-label="Description"><input [(ngModel)]="row.description" (ngModelChange)="onChange()" list="lrGoods"></td>
+                  <td data-label="Pkgs"><input [(ngModel)]="row.pkgs" (ngModelChange)="onChange()" placeholder="ROLL 12" list="lrPkgs"></td>
                   <td class="lr-remove"><button class="btn small danger" (click)="removeLr(i)" [disabled]="inv.lrRows.length === 1">×</button></td>
                 </tr>
               </tbody>
@@ -322,11 +337,12 @@ interface ClientStat { name: string; count: number; total: number; }
           </button>
         </div>
         <div class="inv-list">
-          <div class="inv-row" *ngFor="let s of filteredInvoices">
+          <div class="inv-row" *ngFor="let s of filteredInvoices" [class.cancelled]="s.cancelled">
             <input type="checkbox" [checked]="selectedNos.has(s.invoiceNo)" (change)="toggleSelect(s.invoiceNo)">
             <div class="inv-label">
               <strong>#{{ s.invoiceNo }}</strong>
               <span class="inv-meta">{{ s.dateDisplay }} · {{ s.customer.name }}</span>
+              <span class="inv-cancel" *ngIf="s.cancelled">CANCELLED · {{ s.cancelReason }}</span>
               <span class="inv-lr-hit" *ngIf="matchedLrs(s).length">
                 L.R. {{ matchedLrs(s).join(', ') }}
               </span>
@@ -336,9 +352,11 @@ interface ClientStat { name: string; count: number; total: number; }
             </div>
             <div class="inv-amt">₹{{ fmt(s.total) }}</div>
             <div class="inv-actions">
-              <button class="btn small" (click)="loadInvoice(s.invoiceNo)" [disabled]="loadingEntry">Edit</button>
+              <button class="btn small" *ngIf="!s.cancelled" (click)="loadInvoice(s.invoiceNo)" [disabled]="loadingEntry">Edit</button>
+              <button class="btn small" *ngIf="s.cancelled" (click)="reopenInvoice(s)" [disabled]="cancelBusy">Reopen</button>
               <button class="btn small ghost dark" (click)="copyInvoice(s)">Copy</button>
-              <button class="btn small danger" (click)="deleteInvoiceRow(s)">×</button>
+              <button class="btn small ghost dark" (click)="shareInvoice(s)">Share</button>
+              <button class="btn small danger" *ngIf="!s.cancelled" (click)="cancelInvoice(s)" [disabled]="cancelBusy">Cancel</button>
             </div>
           </div>
           <p class="status empty" *ngIf="!filteredInvoices.length">
@@ -346,7 +364,9 @@ interface ClientStat { name: string; count: number; total: number; }
           </p>
         </div>
         <p class="status"><strong>Edit</strong> = open & update in place ·
-          <strong>Copy</strong> = same details with the next invoice number and today's date.</p>
+          <strong>Copy</strong> = same details with the next invoice number and today's date ·
+          <strong>Share</strong> = send the PDF by WhatsApp, e-mail … ·
+          <strong>Cancel</strong> = keep it on record, but count it as zero.</p>
       </div>
     </section>
 
@@ -414,9 +434,10 @@ interface ClientStat { name: string; count: number; total: number; }
 
         <div class="card">
           <h2>Backup & restore</h2>
-          <p class="status" style="margin:0 0 10px">Download everything as JSON, or restore from a backup file.</p>
+          <p class="status" style="margin:0 0 10px">Download everything as JSON, or restore from a backup file.
+            Last backup on this device: <strong>{{ lastBackup ? (lastBackup | date:'dd.MM.yyyy') : 'none yet' }}</strong></p>
           <div class="grid g2">
-            <button class="btn ghost dark" (click)="backup()">Backup all (JSON)</button>
+            <button class="btn ghost dark" (click)="backup()" [disabled]="backingUp">{{ backingUp ? 'Preparing…' : 'Backup all (JSON)' }}</button>
             <label class="restorebtn">Restore from backup
               <input type="file" accept="application/json" (change)="restore($event)">
             </label>
@@ -706,6 +727,11 @@ interface ClientStat { name: string; count: number; total: number; }
     .errorbar.listerror { margin: 14px 14px 0; display: flex; align-items: center;
       justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 
+    .infobar { margin: 14px 14px 0; padding: 10px 14px; border-radius: 8px; font-size: 13px;
+      background: var(--card); border: 1px solid var(--border); display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .bar-actions { display: flex; gap: 8px; }
+
     /* ---------------- SAVED LIST ---------------- */
     .inv-toolbar { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
     .searchbox { flex: 1; min-width: 200px; }
@@ -723,6 +749,9 @@ interface ClientStat { name: string; count: number; total: number; }
       font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .inv-amt { font-weight: 600; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .inv-actions { display: flex; gap: 6px; }
+    .inv-cancel { display: block; font-size: 11px; font-weight: 600; color: var(--red);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cancelled .inv-amt, .cancelled .recent-amt { text-decoration: line-through; color: var(--muted); }
 
     /* ---------------- REPORTS ---------------- */
     .report-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -912,6 +941,19 @@ export class AppComponent {
   selectedNos = new Set<string>();
   bulkBusy = false;
 
+  cancelBusy = false;
+
+  // backup reminder (remembered per device)
+  backupDue = false;
+  backingUp = false;
+  lastBackup: string | null = null;   // ISO timestamp
+
+  // typing suggestions, rebuilt whenever the saved list loads
+  suggest = { vehicleNo: [] as string[], from: [] as string[], to: [] as string[],
+    description: [] as string[], pkgs: [] as string[] };
+  private vehicleTypes = new Map<string, string>();          // plain vehicle no -> last type used
+  private autoType = new WeakMap<Vehicle, string>();         // type we filled in ourselves
+
   // client manager state
   clientForm: StoredClient | null = null;
   clientBusy = false;
@@ -1002,21 +1044,21 @@ export class AppComponent {
   get monthInvoices(): StoredInvoice[] {
     const d = new Date();
     const prefix = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    return this.savedInvoices.filter(s => (s.isoDate ?? '').startsWith(prefix));
+    return this.savedInvoices.filter(s => !s.cancelled && (s.isoDate ?? '').startsWith(prefix));
   }
 
   get monthRevenue(): number {
-    return this.monthInvoices.reduce((a, s) => a + (Number(s.total) || 0), 0);
+    return this.monthInvoices.reduce((a, s) => a + billedTotal(s), 0);
   }
 
   private get fyInvoices(): StoredInvoice[] {
     const fy = this.currentFyStart();
     const start = `${fy}-04-01`, end = `${fy + 1}-04-01`;
-    return this.savedInvoices.filter(s => s.isoDate >= start && s.isoDate < end);
+    return this.savedInvoices.filter(s => !s.cancelled && s.isoDate >= start && s.isoDate < end);
   }
 
   get fyRevenue(): number {
-    return this.fyInvoices.reduce((a, s) => a + (Number(s.total) || 0), 0);
+    return this.fyInvoices.reduce((a, s) => a + billedTotal(s), 0);
   }
 
   get topClients(): ClientStat[] {
@@ -1120,9 +1162,46 @@ export class AppComponent {
       this.savedInvoices = await this.data.listRecent(200);
       this.listLoaded = true;
       this.listError = false;
+      this.buildSuggestions();
+      this.checkBackupDue();
     } catch {
       this.listError = true;       // keep the last good list; the page shows a warning
     }
+  }
+
+  /** Collect what was typed on recent invoices, latest first, without repeats. */
+  private buildSuggestions(): void {
+    const lists = { vehicleNo: new Map<string, string>(), from: new Map<string, string>(),
+      to: new Map<string, string>(), description: new Map<string, string>(), pkgs: new Map<string, string>() };
+    const add = (list: Map<string, string>, value: string | undefined, key = value) => {
+      const v = String(value ?? '').trim().replace(/\s+/g, ' ');
+      const k = this.plain(String(key ?? ''));
+      if (k && !list.has(k)) { list.set(k, v); }
+    };
+    this.vehicleTypes.clear();
+    this.savedInvoices.forEach(s => {
+      (s.vehicles ?? []).forEach(v => {
+        add(lists.vehicleNo, v.vehicleNo);
+        const no = this.plain(v.vehicleNo), type = (v.vehicleType ?? '').trim();
+        if (no && type && !this.vehicleTypes.has(no)) { this.vehicleTypes.set(no, type); }
+      });
+      (s.lrRows ?? []).forEach(r => {
+        add(lists.from, r.from); add(lists.to, r.to);
+        add(lists.description, r.description); add(lists.pkgs, r.pkgs);
+      });
+    });
+    this.suggest = { vehicleNo: [...lists.vehicleNo.values()], from: [...lists.from.values()],
+      to: [...lists.to.values()], description: [...lists.description.values()], pkgs: [...lists.pkgs.values()] };
+  }
+
+  /** Known vehicle → fill in its type, but never over a type the user typed. */
+  onVehicleNo(v: Vehicle): void {
+    const type = this.vehicleTypes.get(this.plain(v.vehicleNo));
+    if (type && (!v.vehicleType?.trim() || v.vehicleType === this.autoType.get(v))) {
+      v.vehicleType = type;
+      this.autoType.set(v, type);
+    }
+    this.onChange();
   }
 
   /** "Try again" on the load-failed warning. Fills the invoice number only if it is blank. */
@@ -1213,8 +1292,7 @@ export class AppComponent {
       const zip = new JSZip();
       sel.forEach(s => {
         const inv = this.data.rowToInvoice(s, { ...this.inv.company });
-        const safeNo = s.invoiceNo.replace(/[\\/:*?"<>|]/g, '-');
-        zip.file(`${safeNo}.pdf`, this.pdf.blob(inv));
+        zip.file(`${this.safeFileName(s.invoiceNo)}.pdf`, this.pdf.blob(inv));
       });
       const blob = await zip.generateAsync({ type: 'blob' });
       saveAs(blob, `Invoices_${new Date().toISOString().slice(0, 10)}.zip`);
@@ -1226,12 +1304,42 @@ export class AppComponent {
     }
   }
 
+  private safeFileName(s: string): string {
+    return s.replace(/[\\/:*?"<>|]/g, '-');
+  }
+
+  /** Open the device's share menu (WhatsApp, e-mail …) with the PDF attached. */
+  async shareInvoice(s: StoredInvoice): Promise<void> {
+    const name = `Invoice_${this.safeFileName(s.invoiceNo)}.pdf`;
+    try {
+      const blob = this.pdf.blob(this.data.rowToInvoice(s, { ...this.inv.company }));
+      const file = new File([blob], name, { type: 'application/pdf' });
+      if (navigator.canShare?.({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: `Invoice ${s.invoiceNo}` });
+          return;
+        } catch (e: any) {
+          // closed the menu, or it is already open — nothing went wrong
+          if (e?.name === 'AbortError' || e?.name === 'InvalidStateError') { return; }
+        }
+      }
+      saveAs(blob, name);
+      this.toast(`This browser cannot share files. ${name} was downloaded — attach it yourself.`, 'info');
+    } catch (e: any) {
+      this.toast('Share failed: ' + (e?.message ?? 'unknown error.'), 'err');
+    }
+  }
+
   /** Pull a saved invoice from the DB and populate every field of the form. */
   async loadInvoice(invoiceNo: string): Promise<void> {
     this.loadingEntry = true;
     try {
       const rec = await this.data.getInvoice(invoiceNo);
       if (!rec) { this.toast('Invoice not found.', 'err'); return; }
+      if (rec.cancelled) {
+        this.toast(`Invoice ${invoiceNo} is cancelled. Reopen it in "Saved invoices" to edit it.`, 'err');
+        return;
+      }
       // Keep the currently-loaded company header; replace everything else.
       this.inv = this.data.rowToInvoice(rec, { ...this.inv.company });
       this.loadedInvoiceNo = rec.invoiceNo;
@@ -1251,6 +1359,7 @@ export class AppComponent {
     this.inv = this.data.rowToInvoice(s, { ...this.inv.company });
     this.inv.invoiceNo = this.nextInvoiceNo();
     this.inv.date = this.today();
+    this.inv.cancelled = false;
     this.loadedInvoiceNo = null;
     this.onCustomerEdit();
     this.updateWords();
@@ -1258,16 +1367,30 @@ export class AppComponent {
     this.toast(`Copied invoice ${s.invoiceNo} → new invoice ${this.inv.invoiceNo}.`, 'info');
   }
 
-  /** Permanently delete a saved invoice (with confirmation). */
-  async deleteInvoiceRow(s: StoredInvoice): Promise<void> {
-    if (!confirm(`Delete invoice ${s.invoiceNo} (${s.customer?.name ?? ''})?\nThis cannot be undone.`)) { return; }
+  /** Cancel a saved invoice: it stays on record with its number, but counts as zero. */
+  async cancelInvoice(s: StoredInvoice): Promise<void> {
+    const reason = prompt(`Cancel invoice ${s.invoiceNo} (${s.customer?.name ?? ''})?\n` +
+      'It stays in the list and can be reopened later.\n\nReason:');
+    if (reason === null) { return; }
+    if (!reason.trim()) { this.toast('Not cancelled — please give a reason.', 'err'); return; }
+    await this.changeCancelled(s.invoiceNo, reason.trim());
+  }
+
+  async reopenInvoice(s: StoredInvoice): Promise<void> {
+    if (!confirm(`Reopen invoice ${s.invoiceNo}?\nIts amount will count in the totals again.`)) { return; }
+    await this.changeCancelled(s.invoiceNo, null);
+  }
+
+  private async changeCancelled(no: string, reason: string | null): Promise<void> {
+    this.cancelBusy = true;
     try {
-      await this.data.deleteInvoice(s.invoiceNo);
-      this.selectedNos.delete(s.invoiceNo);
+      await this.data.setCancelled(no, reason);
       await this.loadSavedInvoices();
-      this.toast(`Deleted invoice ${s.invoiceNo}.`, 'ok');
+      this.toast(reason === null ? `Reopened invoice ${no}.` : `Cancelled invoice ${no}.`, 'ok');
     } catch (e: any) {
-      this.toast('Delete failed: ' + (e?.message ?? 'check your connection.'), 'err');
+      this.toast('Not changed: ' + (e?.message ?? 'check your connection.'), 'err');
+    } finally {
+      this.cancelBusy = false;
     }
   }
 
@@ -1338,14 +1461,36 @@ export class AppComponent {
 
   // ---------------- BACKUP / REPORTS ----------------
   async backup(): Promise<void> {
-    const json = await this.data.exportAll();
-    const blob = new Blob([json], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `invoices_backup_${new Date().toISOString().slice(0,10)}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    this.toast('Backup downloaded.', 'ok');
+    this.backingUp = true;
+    try {
+      const json = await this.data.exportAll();
+      saveAs(new Blob([json], { type: 'application/json' }),
+        `invoices_backup_${new Date().toISOString().slice(0, 10)}.json`);
+      this.lastBackup = new Date().toISOString();
+      this.backupDue = false;
+      try { localStorage.setItem('sl-last-backup', this.lastBackup); } catch { /* ignore */ }
+      this.toast('Backup downloaded.', 'ok');
+    } catch (e: any) {
+      this.toast('Backup failed: ' + (e?.message ?? 'check your connection.'), 'err');
+    } finally {
+      this.backingUp = false;
+    }
+  }
+
+  /** Remind once a week, per device. "Later" hides the reminder for a day. */
+  private checkBackupDue(): void {
+    const DAY = 24 * 60 * 60 * 1000;
+    const age = (iso: string | null) => iso ? Date.now() - Date.parse(iso) : Infinity;
+    try {
+      this.lastBackup = localStorage.getItem('sl-last-backup');
+      this.backupDue = this.savedInvoices.length > 0 &&
+        age(this.lastBackup) > 7 * DAY && age(localStorage.getItem('sl-backup-later')) > DAY;
+    } catch { this.backupDue = false; }
+  }
+
+  backupLater(): void {
+    this.backupDue = false;
+    try { localStorage.setItem('sl-backup-later', new Date().toISOString()); } catch { /* ignore */ }
   }
 
   async restore(ev: Event): Promise<void> {
@@ -1353,8 +1498,11 @@ export class AppComponent {
     const file = input.files && input.files[0];
     if (!file) { return; }
     try {
-      const text = await file.text();
-      await this.data.importAll(text);
+      const backup = this.data.parseBackup(await file.text());
+      if (!confirm(`Restore ${backup.invoices.length} invoice(s) from "${file.name}"?\n\n` +
+        'Invoices with the same number will be replaced by the version in this file. ' +
+        'Changes made after the backup will be lost for those invoices.')) { return; }
+      await this.data.importAll(backup);
       await this.loadClientsFromDb();
       await this.loadSavedInvoices();
       this.toast('Backup restored.', 'ok');
@@ -1478,9 +1626,20 @@ export class AppComponent {
     if (!replace) { inv.invoiceNo = inv.invoiceNo.trim(); }
     const no = inv.invoiceNo;
     try {
+      // It may have been cancelled after it was opened here, or on another device.
+      if (replace && (await this.data.getInvoice(no))?.cancelled) {
+        await this.loadSavedInvoices();
+        this.toast(`Not saved — invoice ${no} is cancelled. Reopen it in "Saved invoices" first.`, 'err');
+        return;
+      }
       if (!(await this.data.saveInvoice(inv, replace))) {
         // The database already has this number (it may be missing from the loaded list).
         const old = await this.data.getInvoice(no);
+        if (old?.cancelled) {
+          await this.loadSavedInvoices();
+          this.toast(`Not saved — number ${no} belongs to a cancelled invoice. Next free number: ${this.nextInvoiceNo()}.`, 'err');
+          return;
+        }
         const who = old ? `\n\nExisting: ${old.customer?.name ?? ''}, ${old.dateDisplay}, ₹${this.fmt(old.total)}` : '';
         if (!confirm(`Invoice ${no} already exists.${who}\n\nReplace it with the current form? This cannot be undone.`)) {
           await this.loadSavedInvoices();
