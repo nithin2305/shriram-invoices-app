@@ -101,8 +101,12 @@ export class DataService {
   }
 
   // ---------------- INVOICES ----------------
-  /** Save or update. Upserts by invoice_no, so this also "modifies". */
-  async saveInvoice(inv: Invoice): Promise<void> {
+  /**
+   * Save an invoice. With replace = false an existing invoice is never touched:
+   * the database refuses the duplicate number and this returns false.
+   * With replace = true the invoice with that number is overwritten.
+   */
+  async saveInvoice(inv: Invoice, replace: boolean): Promise<boolean> {
     const rec: StoredInvoice = {
       invoiceNo: inv.invoiceNo,
       isoDate: this.toIso(inv.date),
@@ -127,8 +131,12 @@ export class DataService {
       customer_name: rec.customer.name,
       data: rec
     };
-    const { error } = await this.sb.from('invoices').upsert(row, { onConflict: 'invoice_no' });
+    const { error } = replace
+      ? await this.sb.from('invoices').upsert(row, { onConflict: 'invoice_no' })
+      : await this.sb.from('invoices').insert(row);
+    if (!replace && error?.code === '23505') { return false; }   // Postgres unique violation
     if (error) { throw error; }
+    return true;
   }
 
   /** Fetch a single saved invoice by its number (used to populate the form when modifying). */
@@ -139,15 +147,12 @@ export class DataService {
     return data ? (data.data as StoredInvoice) : null;
   }
 
-  async listByMonth(year: number, month: number): Promise<StoredInvoice[]> {
-    const start = `${year}-${String(month).padStart(2, '0')}-01`;
-    const endMonth = month === 12 ? 1 : month + 1;
-    const endYear = month === 12 ? year + 1 : year;
-    const end = `${endYear}-${String(endMonth).padStart(2, '0')}-01`;
+  /** Invoices whose INVOICE DATE (not saved/created date) is between fromIso and toIso, both inclusive. */
+  async listByInvoiceDate(fromIso: string, toIso: string): Promise<StoredInvoice[]> {
     const { data, error } = await this.sb
       .from('invoices').select('data')
-      .gte('iso_date', start).lt('iso_date', end)
-      .order('iso_date');
+      .gte('iso_date', fromIso).lte('iso_date', toIso)
+      .order('iso_date').order('invoice_no');
     if (error) { throw error; }
     return (data ?? []).map(r => r.data as StoredInvoice);
   }

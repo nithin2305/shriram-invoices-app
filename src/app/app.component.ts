@@ -83,6 +83,11 @@ interface ClientStat { name: string; count: number; total: number; }
   <!-- ==================== MAIN ==================== -->
   <main class="main">
 
+    <div class="errorbar listerror" *ngIf="listError">
+      <span>Saved invoices could not be loaded. Lists, totals and the next invoice number may be missing or out of date.</span>
+      <button class="btn small" (click)="retryLoad()">Try again</button>
+    </div>
+
     <!-- ========== DASHBOARD ========== -->
     <section *ngIf="page === 'dashboard'" class="page-wrap">
       <div class="page-head">
@@ -151,7 +156,7 @@ interface ClientStat { name: string; count: number; total: number; }
         <div class="card-head"><h2>Quick actions</h2></div>
         <div class="quick-grid">
           <button class="quick" (click)="startNewInvoice()"><strong>New invoice</strong><span>Start a blank invoice with the next number</span></button>
-          <button class="quick" (click)="go('reports')"><strong>Monthly report</strong><span>Excel summary for any month</span></button>
+          <button class="quick" (click)="go('reports')"><strong>Invoice report</strong><span>Excel summary by invoice date</span></button>
           <button class="quick" (click)="go('clients')"><strong>Manage clients</strong><span>Add or edit billing clients</span></button>
           <button class="quick" (click)="backup()"><strong>Backup data</strong><span>Download everything as JSON</span></button>
         </div>
@@ -169,7 +174,7 @@ interface ClientStat { name: string; count: number; total: number; }
           <button class="btn ghost" (click)="refreshPreview()">Refresh preview</button>
           <button class="btn" (click)="downloadPdf()">PDF</button>
           <button class="btn" (click)="downloadExcel()">Excel</button>
-          <button class="btn save" (click)="saveToDb()">{{ saving ? 'Saving…' : (isExisting ? 'Update entry' : 'Save entry') }}</button>
+          <button class="btn save" (click)="saveToDb()" [disabled]="saving">{{ saving ? 'Saving…' : (isExisting ? 'Update entry' : 'Save entry') }}</button>
         </div>
       </div>
 
@@ -356,18 +361,18 @@ interface ClientStat { name: string; count: number; total: number; }
 
       <div class="report-grid">
         <div class="card">
-          <h2>Monthly report</h2>
-          <p class="status" style="margin:0 0 10px">All invoices of one calendar month as an Excel sheet.</p>
+          <h2>Invoice report</h2>
+          <p class="status" style="margin:0 0 10px">All invoices whose <strong>invoice date</strong> is in this range, as an Excel sheet.</p>
           <div class="grid g2">
-            <label>Year <input type="number" [(ngModel)]="reportYear"></label>
-            <label>Month
-              <select [(ngModel)]="reportMonth">
-                <option *ngFor="let m of months; let i = index" [value]="i+1">{{ m }}</option>
-              </select>
-            </label>
+            <label>Invoice date from <input type="date" [(ngModel)]="rangeFrom"></label>
+            <label>Invoice date to <input type="date" [(ngModel)]="rangeTo"></label>
           </div>
-          <button class="btn wide" style="margin-top:12px" (click)="downloadMonthlyReport()">
-            {{ reporting ? 'Working…' : 'Download monthly Excel' }}
+          <div class="grid g2" style="margin-top:10px">
+            <button class="btn ghost dark" (click)="setRangeMonth(0)">This month</button>
+            <button class="btn ghost dark" (click)="setRangeMonth(-1)">Last month</button>
+          </div>
+          <button class="btn wide" style="margin-top:12px" (click)="downloadMonthlyReport()" [disabled]="reporting">
+            {{ reporting ? 'Working…' : 'Download Excel' }}
           </button>
         </div>
 
@@ -698,6 +703,8 @@ interface ClientStat { name: string; count: number; total: number; }
     .errorbar { background: rgba(220,38,38,.06); border: 1px solid rgba(220,38,38,.35); color: var(--red);
       margin: 0 0 14px; padding: 10px 14px; border-radius: 8px; font-size: 13px; }
     .errorbar ul { margin: 6px 0 0 18px; padding: 0; }
+    .errorbar.listerror { margin: 14px 14px 0; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 
     /* ---------------- SAVED LIST ---------------- */
     .inv-toolbar { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; flex-wrap: wrap; }
@@ -883,9 +890,11 @@ export class AppComponent {
   reporting = false;
   fyReporting = false;
   savedInvoices: StoredInvoice[] = [];
+  private listLoaded = false;   // true once the saved list has loaded at least once
+  listError = false;            // the latest attempt to load it failed
   loadingEntry = false;
-  reportYear = new Date().getFullYear();
-  reportMonth = new Date().getMonth() + 1;
+  rangeFrom = '';    // yyyy-mm-dd, invoice date (set to this month in constructor)
+  rangeTo = '';
   reportClient = '';
   reportFrom = '';   // yyyy-mm-dd (native date input)
   reportTo = '';
@@ -925,6 +934,7 @@ export class AppComponent {
   ) {
     this.updateWords();
     this.selectedClient = CLIENTS[0].name;
+    this.setRangeMonth(0);
     this.initTheme();
     this.checkAuth();
   }
@@ -1074,7 +1084,7 @@ export class AppComponent {
   private async initFromDb(): Promise<void> {
     await this.loadSavedInvoices();
     const next = this.nextInvoiceNo();
-    if (next && this.loadedInvoiceNo === null) {
+    if (this.loadedInvoiceNo === null) {
       this.inv.invoiceNo = next;
       this.refreshPreview();
     }
@@ -1082,7 +1092,8 @@ export class AppComponent {
 
   /** True when the current invoice number already exists in the database. */
   get isExisting(): boolean {
-    return this.savedInvoices.some(s => s.invoiceNo === this.inv.invoiceNo);
+    const no = (this.inv.invoiceNo ?? '').trim();
+    return this.savedInvoices.some(s => (s.invoiceNo ?? '').trim() === no);
   }
 
   /** Existing number that was NOT explicitly loaded → saving would silently overwrite. */
@@ -1090,8 +1101,12 @@ export class AppComponent {
     return this.isExisting && this.inv.invoiceNo !== this.loadedInvoiceNo;
   }
 
-  /** Highest numeric invoice number in the DB + 1 (falls back to the current one). */
+  /**
+   * Highest numeric invoice number in the DB + 1 (falls back to the current one).
+   * Blank while the saved list has never loaded — better no number than a wrong one.
+   */
   private nextInvoiceNo(): string {
+    if (!this.listLoaded) { return ''; }
     const nums = this.savedInvoices
       .map(s => (s.invoiceNo ?? '').trim())
       .filter(no => /^\d+$/.test(no))
@@ -1103,8 +1118,19 @@ export class AppComponent {
   async loadSavedInvoices(): Promise<void> {
     try {
       this.savedInvoices = await this.data.listRecent(200);
+      this.listLoaded = true;
+      this.listError = false;
     } catch {
-      this.savedInvoices = [];
+      this.listError = true;       // keep the last good list; the page shows a warning
+    }
+  }
+
+  /** "Try again" on the load-failed warning. Fills the invoice number only if it is blank. */
+  async retryLoad(): Promise<void> {
+    await this.loadSavedInvoices();
+    if (!this.listError && !this.inv.invoiceNo?.trim()) {
+      this.inv.invoiceNo = this.nextInvoiceNo();
+      this.onChange();
     }
   }
 
@@ -1339,12 +1365,25 @@ export class AppComponent {
     }
   }
 
+  /** Fill the invoice-report range with a whole calendar month (0 = this month, -1 = last month). */
+  setRangeMonth(offset: number): void {
+    const now = new Date();
+    const first = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+    const last = new Date(now.getFullYear(), now.getMonth() + offset + 1, 0);
+    const iso = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    this.rangeFrom = iso(first);
+    this.rangeTo = iso(last);
+  }
+
   async downloadMonthlyReport(): Promise<void> {
+    if (!this.rangeFrom || !this.rangeTo) { this.toast('Pick both "from" and "to" invoice dates.', 'err'); return; }
+    if (this.rangeFrom > this.rangeTo) { this.toast('The "from" date is after the "to" date.', 'err'); return; }
     this.reporting = true;
     try {
-      const rows: StoredInvoice[] = await this.data.listByMonth(this.reportYear, this.reportMonth);
-      if (!rows.length) { this.toast('No invoices found for that month.', 'err'); return; }
-      await this.report.generate(rows, this.reportYear, this.reportMonth);
+      const rows: StoredInvoice[] = await this.data.listByInvoiceDate(this.rangeFrom, this.rangeTo);
+      if (!rows.length) { this.toast('No invoices with an invoice date in that range.', 'err'); return; }
+      await this.report.generate(rows, this.rangeFrom, this.rangeTo);
       this.toast(`Generated report for ${rows.length} invoice(s).`, 'ok');
     } catch (e: any) {
       this.toast('Report failed: ' + (e?.message ?? 'unknown error.'), 'err');
@@ -1426,24 +1465,37 @@ export class AppComponent {
   }
 
   async saveToDb(): Promise<void> {
+    if (this.saving) { return; }
     this.validationErrors = this.validate();
     if (this.validationErrors.length) {
       this.toast('Not saved — fix the errors shown at the top.', 'err');
       return;
     }
-    if (this.overwriteRisk &&
-        !confirm(`Invoice ${this.inv.invoiceNo} already exists in the database.\nOverwrite it with the current form?`)) {
-      return;
-    }
     this.saving = true;
-    const wasExisting = this.isExisting;
+    const inv = this.inv;
+    // Only the invoice that was opened for editing may be replaced without asking.
+    let replace = inv.invoiceNo === this.loadedInvoiceNo;
+    if (!replace) { inv.invoiceNo = inv.invoiceNo.trim(); }
+    const no = inv.invoiceNo;
     try {
-      await this.data.saveInvoice(this.inv);
-      this.loadedInvoiceNo = this.inv.invoiceNo;
+      if (!(await this.data.saveInvoice(inv, replace))) {
+        // The database already has this number (it may be missing from the loaded list).
+        const old = await this.data.getInvoice(no);
+        const who = old ? `\n\nExisting: ${old.customer?.name ?? ''}, ${old.dateDisplay}, ₹${this.fmt(old.total)}` : '';
+        if (!confirm(`Invoice ${no} already exists.${who}\n\nReplace it with the current form? This cannot be undone.`)) {
+          await this.loadSavedInvoices();
+          const next = this.nextInvoiceNo();
+          this.toast(`Not saved — existing invoice ${no} was kept.` +
+            (next && next !== no ? ` Next free number: ${next}.` : ''), 'err');
+          return;
+        }
+        replace = true;
+        await this.data.saveInvoice(inv, replace);
+      }
+      // Skip if another invoice was opened in the form while this one was saving.
+      if (this.inv === inv) { this.loadedInvoiceNo = no; }
       await this.loadSavedInvoices();
-      this.toast(wasExisting
-        ? `Updated invoice ${this.inv.invoiceNo}.`
-        : `Saved invoice ${this.inv.invoiceNo}.`, 'ok');
+      this.toast(replace ? `Updated invoice ${no}.` : `Saved invoice ${no}.`, 'ok');
     } catch (e: any) {
       this.toast('Save failed: ' + (e?.message ?? 'check your connection.'), 'err');
     } finally {

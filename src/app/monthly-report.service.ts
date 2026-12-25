@@ -11,12 +11,13 @@ const THIN_BORDER: Partial<ExcelJS.Borders> = {
 @Injectable({ providedIn: 'root' })
 export class MonthlyReportService {
 
-  /** Build a monthly summary workbook: one row per invoice + totals row. */
-  async generate(rows: StoredInvoice[], year: number, month: number): Promise<void> {
+  /** Invoice-date range report (from/to inclusive, yyyy-mm-dd): one row per invoice + totals row. */
+  async generate(rows: StoredInvoice[], fromIso: string, toIso: string): Promise<void> {
     const wb = new ExcelJS.Workbook();
-    this.addInvoiceSheet(wb, `${year}-${String(month).padStart(2, '0')}`, rows);
+    const d = (iso: string) => iso.split('-').reverse().join('.');   // yyyy-mm-dd -> dd.mm.yyyy
+    this.addInvoiceSheet(wb, `${d(fromIso)} to ${d(toIso)}`, rows);
     const buf = await wb.xlsx.writeBuffer();
-    saveAs(new Blob([buf]), `Monthly_Report_${year}_${String(month).padStart(2, '0')}.xlsx`);
+    saveAs(new Blob([buf]), `Invoice_Report_${d(fromIso)}_to_${d(toIso)}.xlsx`);
   }
 
   /**
